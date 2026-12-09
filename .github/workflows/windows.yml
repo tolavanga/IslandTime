@@ -1,18 +1,24 @@
 name: Проверка сборки Windows
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      beta_tag:
+        description: 'Тег новой беты, например v0.1.0-beta.1. Пустое поле запускает только проверку.'
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
   calendar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: make test
   windows:
     needs: calendar
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -51,3 +57,21 @@ jobs:
         with:
           name: Island-Windows-x64
           path: Island-Windows-x64.zip
+
+  release:
+    if: inputs.beta_tag != ''
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Island-Windows-x64
+      - name: Опубликовать проверенный архив
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BETA_TAG: ${{ inputs.beta_tag }}
+        run: |
+          [[ "$BETA_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          gh release create "$BETA_TAG" Island-Windows-x64.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Остров для Windows · $BETA_TAG" --notes "Распакуйте Island-Windows-x64.zip и запустите Island.exe. Архив прошёл проверку запуска на Windows Server 2022."
