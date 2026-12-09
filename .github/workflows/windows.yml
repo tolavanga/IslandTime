@@ -1,0 +1,53 @@
+name: Проверка сборки Windows
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  calendar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+  windows:
+    needs: calendar
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - name: Собрать приложение
+        shell: msys2 {0}
+        run: make -B CXX=g++ WINDRES=windres
+      - name: Проверить запуск из архива
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path translate.ps1).Path, [ref]$null, [ref]$errors)
+          if ($errors.Count) { throw ($errors -join "`n") }
+          Compress-Archive -Path Island.exe,translate.ps1,README.md -DestinationPath Island-Windows-x64.zip
+          $dest = Join-Path $env:RUNNER_TEMP 'Тест острова'
+          Expand-Archive Island-Windows-x64.zip $dest
+          $process = Start-Process (Join-Path $dest Island.exe) -WorkingDirectory $dest -PassThru
+          try {
+            Add-Type 'using System; using System.Runtime.InteropServices; public class WindowCheck { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp); }'
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              if ($process.HasExited) { throw "Island.exe exited during startup: $($process.ExitCode)" }
+              $window = [WindowCheck]::FindWindow('IslandTimeOverlay', 'Остров')
+              if ($window -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 250
+            } while ((Get-Date) -lt $deadline)
+            if ($window -eq [IntPtr]::Zero) { throw 'Окно острова не появилось' }
+            [void][WindowCheck]::PostMessage($window, 16, [IntPtr]::Zero, [IntPtr]::Zero)
+            if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Ошибка при выходе' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Island-Windows-x64
+          path: Island-Windows-x64.zip
