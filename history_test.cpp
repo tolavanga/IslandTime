@@ -14,8 +14,13 @@ std::time_t stamp(int y, int m, int d, int h, int min, int s) {
     return std::mktime(&t);
 }
 int main() {
+#ifdef _WIN32
+    _putenv_s("TZ", "EST5EDT");
+    _tzset();
+#else
     setenv("TZ", "America/New_York", 1);
     tzset();
+#endif
     History H;
     auto t = stamp(2024, 12, 31, 23, 59, 50);
     H.add(t, t + 30, "Редактор");

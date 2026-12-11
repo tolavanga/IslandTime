@@ -1,6 +1,9 @@
 #define NOMINMAX
 #include "platform.hpp"
 #include "paint.hpp"
+#include "layer.hpp"
+#include "prompt.hpp"
+#include <chrono>
 #include "media.hpp"
 #include "notifications.hpp"
 #include "capture.hpp"
@@ -55,32 +58,6 @@ constexpr UINT mediaMessage = WM_APP + 10, toastMessage = WM_APP + 11;
 constexpr UINT trayMessage = WM_APP + 12;
 const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 enum TimerId { Accounting = 1, Motion, VisibleClock, Wakeup, ToastRead };
-struct Prompt {
-    std::wstring title, value;
-};
-INT_PTR CALLBACK dialogProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_INITDIALOG) {
-        auto p = reinterpret_cast<Prompt *>(lp);
-        SetWindowLongPtrW(w, DWLP_USER, lp);
-        SetWindowTextW(w, p->title.c_str());
-        SetDlgItemTextW(w, 1001, p->value.c_str());
-        SendDlgItemMessageW(w, 1001, EM_SETLIMITTEXT, 240, 0);
-        SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        return TRUE;
-    }
-    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
-        wchar_t value[241]{};
-        GetDlgItemTextW(w, 1001, value, 241);
-        reinterpret_cast<Prompt *>(GetWindowLongPtrW(w, DWLP_USER))->value = value;
-        EndDialog(w, IDOK);
-        return TRUE;
-    }
-    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
-        EndDialog(w, IDCANCEL);
-        return TRUE;
-    }
-    return FALSE;
-}
 struct Clock {
     long long value = 0;
     ULONGLONG since = 0;
@@ -113,7 +90,21 @@ struct App {
     std::string app = "Windows";
     bool animating = false, recordingNow = false;
     HANDLE frameTimer = nullptr;
-    ULONGLONG animationTick = 0;
+    using MotionClock = std::chrono::steady_clock;
+    MotionClock::time_point animStart, nextFrame;
+    double motionMs = 220;
+    Layer compactLayer, panelLayer, motionLayer;
+    float layoutScale = 1.10f;
+    void updateScale() {
+        layoutScale = dpi * 1.10f;
+        MONITORINFO m{sizeof(m)};
+        if (GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &m)) {
+            float availableWidth = float(m.rcWork.right - m.rcWork.left);
+            float availableHeight = m.rcWork.bottom - m.rcWork.top - 8 * dpi;
+            if (availableWidth > 0 && availableHeight > 0)
+                layoutScale = std::min({layoutScale, availableWidth / 470, availableHeight / 346});
+        }
+    }
     std::thread recorder;
     std::atomic<bool> stopRecording{false};
     bool ownForeground = false;
@@ -124,7 +115,7 @@ struct App {
     int tab = 0, offset = 0, remind = 15, timerSeconds = 1500, kfocus = -1;
     Clock timer, watch, focusClock;
     float progress = 0, from = 0, dpi = 1;
-    ULONGLONG animStart = 0, lastSave = 0, lastMedia = 0;
+    ULONGLONG lastSave = 0, lastMedia = 0;
     bool clockOn = false, modal = false, saveError = false;
     std::wstring noticeTitle, noticeText;
     ULONGLONG noticeUntil = 0;
@@ -222,6 +213,13 @@ struct App {
             SetWindowPos(w, foreground, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     void display() {
+        if (!visible()) {
+            animating = false;
+            KillTimer(w, Motion);
+            progress = open ? 1.f : 0.f;
+            motionLayer.reset();
+            panelLayer.reset();
+        }
         ShowWindow(w, visible() ? SW_SHOWNOACTIVATE : SW_HIDE);
         placeBehind(GetForegroundWindow());
         schedule();
@@ -476,7 +474,7 @@ struct App {
         HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
         HBITMAP small = CreateCompatibleBitmap(screen, 24, 18);
         auto old = SelectObject(dc, small);
-        int width = int(470 * dpi), height = int(346 * dpi);
+        int width = int(470 * layoutScale), height = int(346 * layoutScale);
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, nullptr);
         StretchBlt(dc, 0, 0, 24, 18, screen, (GetSystemMetrics(SM_CXSCREEN) - width) / 2, int(8 * dpi), width,
@@ -493,12 +491,12 @@ struct App {
         open = expand;
         kfocus = -1;
         from = progress;
-        animStart = GetTickCount64();
+        bool reversing = animating;
         BOOL animate = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
         if (open) {
             clearNotice();
-            captureBlur();
+            if (!reversing) captureBlur();
             sampleNow();
             if (tab == 0) {
                 usage();
@@ -508,9 +506,11 @@ struct App {
         if (restoreFocus && !open && GetActiveWindow() == w && GetForegroundWindow() == w &&
             IsWindow(lastExternal))
             SetForegroundWindow(lastExternal);
-        if (animate && visible()) {
+        if (animate && visible() && (reversing || prepareMotion())) {
             animating = true;
-            animationTick = 0;
+            hits.clear();
+            motionMs = std::max(80., 220. * std::abs((open ? 1.f : 0.f) - from));
+            animStart = nextFrame = MotionClock::now();
             if (!frameTimer)
                 SetTimer(w, Motion, 15, nullptr);
         } else {
@@ -660,23 +660,28 @@ struct App {
     void home(Canvas &c) {
         auto time = local(std::time(nullptr));
         auto totals = history.totals(today, Period::Day);
-        c.label(two(time.tm_hour) + L":" + two(time.tm_min), 24, 56, 200, 58, 43, c.t.text, true);
+        c.box(16, 58, 244, 78, 17, c.t.card);
+        c.box(267, 58, 187, 78, 17, c.t.card);
+        c.box(16, 204, 438, 129, 18, c.t.card);
+        c.label(two(time.tm_hour) + L":" + two(time.tm_min), 31, 57, 214, 55, 42, c.t.text, true);
         c.label(std::wstring(weekdays[time.tm_wday]) + L", " + std::to_wstring(today.d) + L" " +
                     gen[today.m - 1],
-                25, 109, 245, 21, 14, c.t.muted);
+                33, 108, 217, 21, 13, c.t.muted);
         Pen ring(color(c.t.nav, int(c.alpha * 255)), 4);
-        c.g.DrawEllipse(&ring, 302.f, 78.f, 33.f, 33.f);
-        Pen fill(color(c.t.text, int(c.alpha * 255)), 4);
+        c.g.DrawEllipse(&ring, 284.f, 79.f, 34.f, 34.f);
+        Pen fill(color(c.t.active, int(c.alpha * 255)), 4);
         fill.SetStartCap(LineCapRound);
         fill.SetEndCap(LineCapRound);
-        c.g.DrawArc(&fill, 302.f, 78.f, 33.f, 33.f, -90.f, 3.6f * cpu);
-        c.label(L"ЦП " + std::to_wstring(cpu) + L"%", 338, 65, 108, 32, 21, c.t.text, true, 2);
-        c.label(L"ОЗУ " + std::to_wstring(ram) + L"%", 338, 98, 108, 21, 13, c.t.muted, false, 2);
-        c.box(24, 144, 422, 51, 14, c.t.card);
+        c.g.DrawArc(&fill, 284.f, 79.f, 34.f, 34.f, -90.f, 3.6f * cpu);
+        c.label(L"ЦП " + std::to_wstring(cpu) + L"%", 320, 68, 118, 32, 20, c.t.text, true, 2);
+        c.label(L"ОЗУ " + std::to_wstring(ram) + L"%", 320, 98, 118, 21, 13, c.t.muted, false, 2);
+        c.box(16, 144, 438, 52, 16, c.t.nav);
+        c.box(304, 155, 1, 29, 0.5f, c.t.muted, 90);
         badge(c, app, 36, 154, 31);
         c.label(wide(app), 79, 147, 224, 24, 15, c.t.text, true);
         c.label(L"сегодня " + duration(totals[app]), 80, 171, 224, 17, 12, c.t.muted);
-        c.label(duration(sum(totals)), 302, 145, 131, 48, 18, c.t.text, true, 2);
+        c.label(L"Всего за день", 311, 149, 124, 17, 11, c.t.muted, false, 2);
+        c.label(duration(sum(totals)), 311, 166, 124, 25, 17, c.t.active, true, 2);
         c.hit(24, 144, 422, 51, [this] { switchTab(3); });
         c.box(24, 213, 48, 48, 11, c.t.nav);
         if (track.cover) {
@@ -687,7 +692,10 @@ struct App {
             c.g.DrawImage(track.cover.get(), 24, 213, 48, 48);
             c.g.Restore(state);
         } else
-            c.label(L"♫", 24, 213, 48, 48, 23, c.t.text, true, 1);
+            for (int i = 0; i < 5; ++i) {
+                constexpr float levels[] = {8, 17, 24, 13, 9};
+                c.box(33 + 6.f * i, 237 - levels[i] / 2, 3.5f, levels[i], 2, c.t.active);
+            }
         c.label(track.title.empty() ? L"Музыка" : track.title, 84, 211, 362, 26, 17, c.t.text, true);
         c.label(track.title.empty() ? L"Включите трек в плеере" : track.artist, 85, 238, 357, 20, 13,
                 c.t.muted);
@@ -697,7 +705,7 @@ struct App {
             position = std::min(track.length,
                                 position + std::clamp<long long>(std::time(nullptr) - lastTrack.wall, 0, 15));
         if (track.length > 0)
-            c.box(24, 274, 422.f * std::clamp(double(position) / track.length, 0., 1.), 3, 2, c.t.text);
+            c.box(24, 274, 422.f * std::clamp(double(position) / track.length, 0., 1.), 3, 2, c.t.active);
         c.label(digital(position), 24, 281, 70, 30, 11, c.t.muted);
         c.label(digital(track.length), 376, 281, 70, 30, 11, c.t.muted, false, 2);
         auto transport = [&](float x, int cmd) {
@@ -820,8 +828,8 @@ struct App {
             },
             stopwatch);
         auto &current = stopwatch ? watch : timer;
-        c.label(digital(stopwatch ? watch.elapsed() : timerSeconds - timer.elapsed(), stopwatch), 24, 111,
-                422, 76, 48, c.t.text, true, 1);
+        c.label(digital(stopwatch ? watch.elapsed() : timerSeconds - timer.elapsed(), stopwatch), 24, stopwatch ? 111 : 100,
+                422, stopwatch ? 76 : 70, 48, c.t.text, true, 1);
         if (!stopwatch) {
             c.button(L"Ввести минуты", 159, 174, 152, 24, [this] {
                 if (timer.running) {
@@ -900,7 +908,8 @@ struct App {
             true, 14);
     }
     bool edit(std::wstring title, std::wstring &value) {
-        Prompt p{std::move(title), value};
+        Prompt p{std::move(title), value, themes[prefs.theme]};
+        if (prefs.ink >= 0) p.theme.text = DWORD(prefs.ink);
         modal = true;
         auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), w, dialogProc,
                                       reinterpret_cast<LPARAM>(&p));
@@ -1156,7 +1165,7 @@ struct App {
             settings();
             draw();
         });
-        c.label(std::to_wstring(prefs.opacity) + L"%", 310, 261, 85, 29, 15, c.t.text, true, 1);
+        c.label(std::to_wstring(prefs.opacity) + L"%", 305, 261, 110, 29, 15, c.t.text, true, 1);
         c.button(L"+", 415, 261, 31, 29, [this] {
             prefs.opacity = std::min(100, prefs.opacity + 5);
             settings();
@@ -1188,9 +1197,7 @@ struct App {
         (void)height;
     }
     std::wstring compactKey;
-    void draw(bool onlyIfChanged = false) {
-        if (!w || !visible())
-            return;
+    bool renderView(Layer &layer, bool expanded, bool onlyIfChanged = false) {
         auto now = local(std::time(nullptr));
         std::wstring shortValue = two(now.tm_hour) + L":" + two(now.tm_min);
         int compactIcon = 0;
@@ -1205,38 +1212,23 @@ struct App {
         }
         if (recordingNow)
             shortValue = L"● REC";
-        bool toast = noticeUntil && !open;
+        bool toast = noticeUntil && !expanded;
         std::wstring key = wide(app) + shortValue + std::to_wstring(compactIcon) +
                            std::to_wstring(prefs.theme) + std::to_wstring(prev.idleSeconds >= idleLimit);
-        if (onlyIfChanged && !open && !toast && progress == 0 && key == compactKey)
-            return;
+        if (onlyIfChanged && !expanded && !toast && key == compactKey && layer.pixels)
+            return false;
         compactKey = key;
         hits.clear();
         float cw = toast ? 378.f : 148.f, ch = toast ? (incoming.action.empty() ? 73.f : 102.f) : 34.f;
-        float width = cw + (470 - cw) * progress, height = ch + (346 - ch) * progress;
-        int px = int(std::ceil(width * dpi)), py = int(std::ceil(height * dpi));
-        HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = px;
-        info.bmiHeader.biHeight = -py;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        void *bits = nullptr;
-        auto dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib) {
-            DeleteDC(dc);
-            ReleaseDC(nullptr, screen);
-            return;
-        }
-        auto old = SelectObject(dc, dib);
+        float width = expanded ? 470.f : cw, height = expanded ? 346.f : ch;
+        int px = int(std::ceil(width * layoutScale)), py = int(std::ceil(height * layoutScale));
+        if (!layer.resize(px, py)) return false;
         {
-            Bitmap surface(px, py, px * 4, PixelFormat32bppPARGB, static_cast<BYTE *>(bits));
+            Bitmap surface(px, py, px * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE *>(layer.pixels));
             Graphics g(&surface);
             g.Clear(Color(0, 0, 0, 0));
             g.SetPageUnit(UnitPixel);
-            g.ScaleTransform(dpi, dpi);
+            g.ScaleTransform(layoutScale, layoutScale);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             g.SetTextContrast(4);
@@ -1244,9 +1236,9 @@ struct App {
             Canvas c{g, themes[prefs.theme], hits};
             if (prefs.ink >= 0 && prefs.ink <= 0xffffff)
                 c.t.text = DWORD(prefs.ink);
-            float radius = 17 + progress * 17;
+            float radius = expanded ? 30.f : 17.f;
             c.box(.5f, .5f, width - 1, height - 1, radius, c.t.bg);
-            if (progress > .2f && (photo || blur)) {
+            if (expanded && (photo || blur)) {
                 auto st = g.Save();
                 GraphicsPath clip;
                 rounded(clip, {.5f, .5f, width - 1, height - 1}, radius);
@@ -1257,8 +1249,7 @@ struct App {
                 c.box(0, 0, width, height, 0, c.t.bg, 170);
                 g.Restore(st);
             }
-            if (progress < .50f) {
-                c.alpha = std::max(0.f, 1 - progress * 2);
+            if (!expanded) {
                 if (toast)
                     notifyPanel(c, width, height);
                 else {
@@ -1275,14 +1266,8 @@ struct App {
                     c.hit(0, 0, width, height, [this] { toggle(true); });
                 }
             } else {
-                c.alpha = std::clamp((progress - .5f) * 2, 0.f, 1.f);
                 auto st = g.Save();
-                g.TranslateTransform((width - 470) / 2, 0);
-                if (!open || progress < .99f) {
-                    GraphicsPath bounds;
-                    rounded(bounds, {(470 - width) / 2, 0, width, height}, radius);
-                    g.SetClip(&bounds);
-                }
+                if (tab != 0) c.box(13, 56, 444, 282, 20, c.t.card, 150);
                 c.box(24, 18, 365, 31, 16, c.t.nav);
                 float x = 28;
                 for (int i = 0; i < 8; i++) {
@@ -1356,19 +1341,50 @@ struct App {
             }
             g.Flush(FlushIntentionSync);
         }
+        return true;
+    }
+    void present(const Layer &layer, int px, int py) {
         MONITORINFO m{sizeof(m)};
         GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &m);
         POINT pos{(m.rcWork.left + m.rcWork.right - px) / 2, m.rcWork.top + int(8 * dpi)}, src{};
         SIZE dimensions{px, py};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, BYTE(prefs.opacity * 255 / 100), AC_SRC_ALPHA};
-        UpdateLayeredWindow(w, screen, &pos, &dimensions, dc, &src, 0, &blend, ULW_ALPHA);
-        SelectObject(dc, old);
-        DeleteObject(dib);
-        DeleteDC(dc);
-        ReleaseDC(nullptr, screen);
+        UpdateLayeredWindow(w, nullptr, &pos, &dimensions, layer.dc, &src, 0, &blend, ULW_ALPHA);
+    }
+    bool prepareMotion() {
+        if (!renderView(compactLayer, false) || !renderView(panelLayer, true) ||
+            !motionLayer.resize(panelLayer.width, panelLayer.height))
+            return false;
+        // The moving outline supplies its own alpha mask.
+        uint32_t bg = themes[prefs.theme].bg;
+        for (auto layer : {&compactLayer, &panelLayer}) {
+            for (int i = 0; i < layer->width * layer->height; ++i) {
+                auto &pixel = layer->pixels[i];
+                unsigned alpha = pixel >> 24;
+                if (alpha < 255)
+                    pixel = (pixel + mixPixels(0, bg, 256 - alpha * 256 / 255)) | 0xff000000;
+            }
+        }
+        return true;
+    }
+    void draw(bool onlyIfChanged = false) {
+        if (!w || !visible()) return;
+        if (animating) {
+            int width = compactLayer.width + std::lround((panelLayer.width - compactLayer.width) * progress);
+            int height = compactLayer.height + std::lround((panelLayer.height - compactLayer.height) * progress);
+            revealLayers(motionLayer, compactLayer, panelLayer, width, height, progress,
+                         (17.f + 13.f * progress) * layoutScale, 0xff000000 | themes[prefs.theme].bg);
+            present(motionLayer, width, height);
+            return;
+        }
+        motionLayer.reset();
+        if (!open) panelLayer.reset();
+        auto &view = open ? panelLayer : compactLayer;
+        if (renderView(view, open, onlyIfChanged))
+            present(view, view.width, view.height);
     }
     void click(float x, float y) {
-        if (progress > 0 && progress < 1) {
+        if (animating) {
             toggle(!open);
             return;
         }
@@ -1421,7 +1437,7 @@ void CALLBACK winEvent(HWINEVENTHOOK, DWORD event, HWND win, LONG obj, LONG chil
         HWND current = GetForegroundWindow();
         app.setForeground(current);
         app.placeBehind(GetForegroundWindow());
-        if (app.open && app.tab == 0 && !app.modal)
+        if (app.open && app.tab == 0 && !app.modal && !app.animating)
             app.draw();
     } else if (event == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW && child == CHILDID_SELF &&
                win && win == app.fullscreenWatch) {
@@ -1465,7 +1481,9 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
         if (wp == Motion) {
-            float t = std::min(1.f, (GetTickCount64() - app.animStart) / 240.f);
+            if (!app.animating) return 0;
+            auto elapsed = std::chrono::duration<double, std::milli>(App::MotionClock::now() - app.animStart);
+            float t = std::min(1.f, float(elapsed.count() / app.motionMs));
             float easing = 1 - (1 - t) * (1 - t) * (1 - t);
             app.progress = app.from + ((app.open ? 1.f : 0.f) - app.from) * easing;
             if (t >= 1) {
@@ -1497,7 +1515,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONUP:
         app.kfocus = -1;
-        app.click(GET_X_LPARAM(lp) / app.dpi, GET_Y_LPARAM(lp) / app.dpi);
+        app.click(GET_X_LPARAM(lp) / app.layoutScale, GET_Y_LPARAM(lp) / app.layoutScale);
         return 0;
     case WM_MOUSEWHEEL:
         if (app.open) {
@@ -1548,10 +1566,13 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DPICHANGED:
         app.dpi = HIWORD(wp) / 96.f;
-        app.draw();
-        return 0;
+        [[fallthrough]];
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
+        app.animating = false;
+        KillTimer(w, Motion);
+        app.progress = app.open ? 1.f : 0.f;
+        app.updateScale();
         app.draw();
         return 0;
     case WM_WTSSESSION_CHANGE:
@@ -1672,6 +1693,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     app.dpi = GetDpiForWindow(app.w) / 96.f;
     if (app.dpi <= 0)
         app.dpi = 1;
+    app.updateScale();
     if (!app.prefs.fontName.empty()) {
         FontFamily family(app.prefs.fontName.c_str());
         if (family.GetLastStatus() == Ok)
@@ -1698,18 +1720,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     while (true) {
         if (app.animating && app.frameTimer) {
             LARGE_INTEGER due{};
-            auto elapsed = GetTickCount64() - app.animStart;
-            app.animationTick = std::max(app.animationTick + 1, elapsed * 120 / 1000 + 1);
-            due.QuadPart = -std::max<LONGLONG>(1, LONGLONG(app.animationTick * 10000000 / 120) -
-                                                      LONGLONG(elapsed * 10000));
-            SetWaitableTimer(app.frameTimer, &due, 0, nullptr, nullptr, FALSE);
-            auto ready =
-                MsgWaitForMultipleObjectsEx(1, &app.frameTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (ready == WAIT_OBJECT_0) {
+            auto now = App::MotionClock::now();
+            if (now >= app.nextFrame) {
+                constexpr auto interval = std::chrono::nanoseconds(1000000000 / 120);
+                app.nextFrame += interval * (1 + (now - app.nextFrame) / interval);
                 SendMessageW(app.w, WM_TIMER, Motion, 0);
-                continue;
+                if (!PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE)) continue;
+            } else {
+                auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(app.nextFrame - now).count();
+                due.QuadPart = -std::max<LONGLONG>(1, ns / 100);
+                if (!SetWaitableTimer(app.frameTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    CloseHandle(app.frameTimer);
+                    app.frameTimer = nullptr;
+                    SetTimer(app.w, Motion, 15, nullptr);
+                    continue;
+                }
+                MsgWaitForMultipleObjectsEx(1, &app.frameTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (!PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE)) continue;
             }
-            --app.animationTick;
         }
         if (GetMessageW(&msg, nullptr, 0, 0) <= 0)
             break;
