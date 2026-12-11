@@ -105,7 +105,8 @@ struct App {
     int detail = 0;
     std::vector<std::pair<int, fs::path>> captures;
     Prefs prefs;
-    HWINEVENTHOOK frontHook = nullptr, showHook = nullptr;
+    HWINEVENTHOOK frontHook = nullptr, showHook = nullptr, locationHook = nullptr;
+    HWND fullscreenWatch = nullptr;
     bool locked = false, sleeping = false, hidden = false;
     bool inTray = false, trayReady = false, selecting = false;
     Sample prev{};
@@ -197,7 +198,17 @@ struct App {
                 app = it->second;
             }
         }
-        bool next = prefs.hideFull && fullScreen(foreground);
+        updateFullscreen();
+    }
+    void watchLocation(HWND window);
+    void updateFullscreen() {
+        HWND current = GetForegroundWindow();
+        bool next = prefs.hideFull && fullScreen(current);
+        // Keep watching mode changes on this window until focus moves away.
+        if (next)
+            watchLocation(current);
+        else if (!prefs.hideFull || current != fullscreenWatch)
+            watchLocation(nullptr);
         if (hidden != next) {
             hidden = next;
             display();
@@ -1383,6 +1394,7 @@ struct App {
         Shell_NotifyIconW(NIM_DELETE, &icon);
         if (frontHook)
             UnhookWinEvent(frontHook);
+        watchLocation(nullptr);
         if (showHook)
             UnhookWinEvent(showHook);
         WTSUnRegisterSessionNotification(w);
@@ -1402,19 +1414,35 @@ struct App {
     }
 } app;
 void CALLBACK winEvent(HWINEVENTHOOK, DWORD event, HWND win, LONG obj, LONG child, DWORD, DWORD) {
-    if (!app.w || !win)
+    if (!app.w)
         return;
     if (event == EVENT_SYSTEM_FOREGROUND) {
-        app.setForeground(win);
-        app.placeBehind(win);
+        // An out-of-context event can arrive after focus has already moved again.
+        HWND current = GetForegroundWindow();
+        app.setForeground(current);
+        app.placeBehind(GetForegroundWindow());
         if (app.open && app.tab == 0 && !app.modal)
             app.draw();
-    } else if (event == EVENT_OBJECT_SHOW && obj == OBJID_WINDOW && child == CHILDID_SELF &&
+    } else if (event == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW && child == CHILDID_SELF &&
+               win && win == app.fullscreenWatch) {
+        app.updateFullscreen();
+    } else if (event == EVENT_OBJECT_SHOW && win && obj == OBJID_WINDOW && child == CHILDID_SELF &&
                app.prefs.alerts && !app.focus &&
                (notifications::shellPopup(win) || notifications::callPopup(win))) {
         app.pendingToast = win;
         SetTimer(app.w, ToastRead, 180, nullptr);
     }
+}
+void App::watchLocation(HWND window) {
+    if (window == fullscreenWatch)
+        return;
+    if (locationHook)
+        UnhookWinEvent(locationHook);
+    DWORD thread = window ? GetWindowThreadProcessId(window, nullptr) : 0;
+    locationHook = thread ? SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                            winEvent, 0, thread, WINEVENT_OUTOFCONTEXT)
+                          : nullptr;
+    fullscreenWatch = locationHook ? window : nullptr;
 }
 void App::configureToast() {
     if (showHook) {
