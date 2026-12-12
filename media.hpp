@@ -8,6 +8,12 @@
 #include <wrl/client.h>
 #include <string>
 #include <memory>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+
+#include <tlhelp32.h>
+#include <vector>
+#include <algorithm>
 
 // ABI subset of Windows.Media.Control, available since Windows 10 1809.
 // All interfaces returned by WinRT are owned by ComPtr.
@@ -72,8 +78,13 @@ struct Session : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE SetRate(double, Action **) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetShuffle(boolean, Action **) = 0;
 };
+struct Sessions : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE At(UINT32, Session **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Size(UINT32 *) = 0;
+};
 struct Manager : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE Current(Session **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE All(Sessions **) = 0;
 };
 struct Factory : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE Request(Operation<Manager *> **) = 0;
@@ -101,8 +112,9 @@ inline std::wstring take(HSTRING s) {
     return result;
 }
 struct Track {
-    std::wstring title, artist;
+    std::wstring title, artist, sourceName;
     bool playing = false;
+    bool hasSession = false;
     long long pos = 0, length = 0;
     int shuffle = -1, repeat = -1;
     std::shared_ptr<Gdiplus::Bitmap> cover;
@@ -129,6 +141,66 @@ inline std::shared_ptr<Gdiplus::Bitmap> artwork(Properties *props) {
     g.DrawImage(&source, 0, 0, 64, 64);
     return small;
 }
+inline bool isPlaying(Session *s) {
+    ComPtr<Playback> info;
+    int status = 0;
+    return s && SUCCEEDED(s->GetPlayback(&info)) && info && SUCCEEDED(info->Status(&status)) && status == 4;
+}
+struct SessionMeter : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float *) = 0;
+};
+inline Track yandexAudio() {
+    constexpr GUID meterId = {0xc02216f6,0x8c67,0x4b5b,{0x9d,0x00,0xd0,0x08,0xe7,0x3e,0x00,0x64}};
+    Track t;
+    std::vector<DWORD> players;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return t;
+    PROCESSENTRY32W p{sizeof(p)};
+    if (Process32FirstW(snapshot, &p)) do {
+        if (!_wcsicmp(p.szExeFile,L"Яндекс Музыка.exe") || !_wcsicmp(p.szExeFile,L"Yandex Music.exe") ||
+            !_wcsicmp(p.szExeFile,L"YandexMusic.exe")) players.push_back(p.th32ProcessID);
+    } while (Process32NextW(snapshot,&p));
+    CloseHandle(snapshot);
+    if (players.empty()) return t;
+    ComPtr<IMMDeviceEnumerator> devices;
+    ComPtr<IMMDeviceCollection> outputs;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&devices))) ||
+        FAILED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &outputs))) return t;
+
+    UINT count = 0;
+    outputs->GetCount(&count);
+    for (UINT i=0; i<count && !t.playing; ++i) {
+        ComPtr<IMMDevice> device;
+        ComPtr<IAudioSessionManager2> manager;
+        ComPtr<IAudioSessionEnumerator> sessions;
+        if (FAILED(outputs->Item(i,&device)) ||
+            FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(manager.GetAddressOf())))) continue;
+        if (FAILED(manager->GetSessionEnumerator(&sessions))) continue;
+        int n=0;
+        sessions->GetCount(&n);
+        for (int j=0; j<n && !t.playing; ++j) {
+            ComPtr<IAudioSessionControl> control;
+            ComPtr<IAudioSessionControl2> identity;
+            AudioSessionState state;
+            DWORD pid=0;
+            if (FAILED(sessions->GetSession(j,&control)) || FAILED(control->GetState(&state)) ||
+                state!=AudioSessionStateActive || FAILED(control.As(&identity)) || FAILED(identity->GetProcessId(&pid)) ||
+                std::find(players.begin(),players.end(),pid)==players.end()) continue;
+            ComPtr<SessionMeter> meter;
+            if (FAILED(control->QueryInterface(meterId, reinterpret_cast<void **>(meter.GetAddressOf())))) continue;
+            for (int k=0;k<4 && !t.playing;++k) {
+                if (k) Sleep(25);
+                float peak=0;
+                t.playing=SUCCEEDED(meter->GetPeakValue(&peak)) && peak>0.00001f;
+
+            }
+        }
+    }
+    if (!t.playing) return t;
+    t.sourceName=L"Яндекс Музыка";
+    return t;
+}
 inline Track read(int command, const Track &previous) {
     Track result;
     constexpr wchar_t name[] = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
@@ -141,9 +213,23 @@ inline Track read(int command, const Track &previous) {
     ComPtr<Operation<Manager *>> request;
     ComPtr<Manager> manager;
     ComPtr<Session> session;
-    if (FAILED(hr) || FAILED(factory->Request(&request)) || !finish(request.Get(), manager.GetAddressOf()) ||
-        FAILED(manager->Current(&session)) || !session)
-        return result;
+    if (SUCCEEDED(hr) && SUCCEEDED(factory->Request(&request)) && finish(request.Get(), manager.GetAddressOf()) && manager) {
+        manager->Current(&session);
+        if (!isPlaying(session.Get())) {
+            ComPtr<Sessions> all;
+            UINT32 count=0;
+            if (SUCCEEDED(manager->All(&all)) && all && SUCCEEDED(all->Size(&count)))
+                for (UINT32 i=0; i<count; ++i) {
+                    ComPtr<Session> candidate;
+                    if (SUCCEEDED(all->At(i,&candidate)) && isPlaying(candidate.Get())) { session=candidate; break; }
+                }
+        }
+    }
+    if (!isPlaying(session.Get())) {
+        auto fallback=yandexAudio();
+        if (fallback.playing || !session) return fallback;
+    }
+    result.hasSession=true;
     if (command) {
         ComPtr<Action> action;
         if (command == 1)

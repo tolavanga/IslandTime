@@ -57,7 +57,7 @@ std::wstring dateLabel(Date d, Period p) {
 constexpr UINT mediaMessage = WM_APP + 10, toastMessage = WM_APP + 11;
 constexpr UINT trayMessage = WM_APP + 12;
 const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-enum TimerId { Accounting = 1, Motion, VisibleClock, Wakeup, ToastRead };
+enum TimerId { Accounting = 1, Motion, VisibleClock, Wakeup, ToastRead, MusicWave };
 struct Clock {
     long long value = 0;
     ULONGLONG since = 0;
@@ -116,7 +116,7 @@ struct App {
     Clock timer, watch, focusClock;
     float progress = 0, from = 0, dpi = 1;
     ULONGLONG lastSave = 0, lastMedia = 0;
-    bool clockOn = false, modal = false, saveError = false;
+    bool clockOn = false, waveOn = false, modal = false, saveError = false;
     std::wstring noticeTitle, noticeText;
     ULONGLONG noticeUntil = 0;
     notifications::Toast incoming;
@@ -552,6 +552,15 @@ struct App {
         }
     }
     void schedule() {
+        bool wave = visible() && !open && !animating && !noticeUntil && track.playing;
+        if (wave != waveOn) {
+            if (wave)
+                waveOn = SetTimer(w, MusicWave, 33, nullptr) != 0;
+            else {
+                KillTimer(w, MusicWave);
+                waveOn = false;
+            }
+        }
         bool ticking = stopwatch ? watch.running : timer.running;
         bool need = visible() && (noticeUntil || (open ? ((tab == 0 && track.playing) ||
                                                           (tab == 1 && ticking) || (tab == 2 && focus))
@@ -696,9 +705,11 @@ struct App {
                 constexpr float levels[] = {8, 17, 24, 13, 9};
                 c.box(33 + 6.f * i, 237 - levels[i] / 2, 3.5f, levels[i], 2, c.t.active);
             }
-        c.label(track.title.empty() ? L"Музыка" : track.title, 84, 211, 362, 26, 17, c.t.text, true);
-        c.label(track.title.empty() ? L"Включите трек в плеере" : track.artist, 85, 238, 357, 20, 13,
+        c.label(track.title.empty() ? (track.sourceName.empty() ? L"Музыка" : track.sourceName) : track.title, 84, 211, 362, 26, 17, c.t.text, true);
+        c.label(track.title.empty() ? (track.playing ? (track.artist.empty() ? L"Идёт воспроизведение" : track.artist)
+                                                     : L"Нет активного трека") : track.artist, 85, 238, 357, 20, 13,
                 c.t.muted);
+        if (!track.hasSession) return;
         c.box(24, 274, 422, 3, 2, c.t.nav);
         auto position = track.pos;
         if (track.playing && track.length > 0)
@@ -706,6 +717,7 @@ struct App {
                                 position + std::clamp<long long>(std::time(nullptr) - lastTrack.wall, 0, 15));
         if (track.length > 0)
             c.box(24, 274, 422.f * std::clamp(double(position) / track.length, 0., 1.), 3, 2, c.t.active);
+
         c.label(digital(position), 24, 281, 70, 30, 11, c.t.muted);
         c.label(digital(track.length), 376, 281, 70, 30, 11, c.t.muted, false, 2);
         auto transport = [&](float x, int cmd) {
@@ -1367,6 +1379,26 @@ struct App {
         }
         return true;
     }
+    void drawWave() {
+        if (!waveOn || !visible() || open || animating || noticeUntil || !compactLayer.pixels) return;
+        auto &layer = compactLayer;
+        {
+            Bitmap surface(layer.width, layer.height, layer.width * 4, PixelFormat32bppPARGB,
+                           reinterpret_cast<BYTE *>(layer.pixels));
+            Graphics g(&surface);
+            g.SetPageUnit(UnitPixel);
+            g.ScaleTransform(layoutScale, layoutScale);
+            SolidBrush bg(color(themes[prefs.theme].bg)), ink(color(themes[prefs.theme].active));
+            g.FillRectangle(&bg, 113.f, 4.f, 18.f, 26.f);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            float phase = float(GetTickCount64() % 1600) * (6.2831853f / 1600.f);
+            for (int i=0; i<4; ++i) {
+                float height = 11.f + 7.f * std::sin(phase * 2 + i * 1.15f) + 2.f * std::sin(phase + i);
+                g.FillRectangle(&ink, 115.f + i*4.f, (34.f-height)/2, 2.5f, height);
+            }
+        }
+        present(layer, layer.width, layer.height);
+    }
     void draw(bool onlyIfChanged = false) {
         if (!w || !visible()) return;
         if (animating) {
@@ -1490,8 +1522,12 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 app.animating = false;
                 KillTimer(w, Motion);
                 app.progress = app.open ? 1 : 0;
+                app.schedule();
             }
             app.draw();
+        } else if (wp == MusicWave) {
+            app.drawWave();
+            if (app.waveOn && GetTickCount64() - app.lastMedia >= 4000) app.music();
         } else if (wp == Accounting) {
             app.setForeground(GetForegroundWindow());
             if (GetTickCount64() - app.lastSave >= 60000)
@@ -1499,7 +1535,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             bool onHome = app.visible() && app.open && app.tab == 0;
             if (onHome)
                 app.usage();
-            if (!app.sleeping && !app.locked && (onHome || app.prefs.logMusic) &&
+            if (!app.sleeping && !app.locked && (onHome || (app.visible() && !app.open) || app.prefs.logMusic) &&
                 GetTickCount64() - app.lastMedia >= 10000)
                 app.music();
             app.draw(true);
@@ -1613,7 +1649,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         app.receiveTrack(std::move(*next));
         app.mediaBusy = false;
         app.schedule();
-        if (app.open && app.tab == 0)
+        if (!app.open || app.tab == 0)
             app.draw();
         return 0;
     }
@@ -1711,6 +1747,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     app.configureToast();
     app.registerTray();
     SetTimer(app.w, Accounting, 15000, nullptr);
+    if (!app.locked) app.music();
     app.display();
     app.deadlines();
     app.frameTimer = CreateWaitableTimerExW(nullptr, nullptr, 2, TIMER_ALL_ACCESS);
