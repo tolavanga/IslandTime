@@ -77,6 +77,7 @@ struct Session : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE SetRepeat(int, Action **) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetRate(double, Action **) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetShuffle(boolean, Action **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Seek(INT64, Action **) = 0;
 };
 struct Sessions : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE At(UINT32, Session **) = 0;
@@ -112,7 +113,8 @@ inline std::wstring take(HSTRING s) {
     return result;
 }
 struct Track {
-    std::wstring title, artist, sourceName;
+    ComPtr<IAgileReference> managerRef, sessionRef;
+    std::wstring title, artist, sourceName, sessionId;
     bool playing = false;
     bool hasSession = false;
     long long pos = 0, length = 0;
@@ -140,6 +142,10 @@ inline std::shared_ptr<Gdiplus::Bitmap> artwork(Properties *props) {
     Gdiplus::Graphics g(small.get());
     g.DrawImage(&source, 0, 0, 64, 64);
     return small;
+}
+inline std::wstring sessionId(Session *s) {
+    HSTRING id = nullptr;
+    return s && SUCCEEDED(s->Source(&id)) ? take(id) : std::wstring{};
 }
 inline bool isPlaying(Session *s) {
     ComPtr<Playback> info;
@@ -197,12 +203,14 @@ inline Track yandexAudio() {
             }
         }
     }
-    if (!t.playing) return t;
+
     t.sourceName=L"Яндекс Музыка";
     return t;
 }
-inline Track read(int command, const Track &previous) {
+inline Track read(int command, const Track &previous, double fraction = 0) {
     Track result;
+    constexpr GUID sessionIid = {0x7148c835,0x9b14,0x5ae2,{0xab,0x85,0xdc,0x9b,0x1c,0x14,0xe1,0xa8}};
+    constexpr GUID managerIid = {0xcace8eac,0xe86e,0x504a,{0xab,0x31,0x5f,0xf8,0xff,0x1b,0xce,0x49}};
     constexpr wchar_t name[] = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
     const GUID iid = {0x2050c4ee, 0x11a0, 0x57de, {0xae, 0xd7, 0xc9, 0x7c, 0x70, 0x33, 0x82, 0x45}};
     HSTRING className = nullptr;
@@ -213,23 +221,40 @@ inline Track read(int command, const Track &previous) {
     ComPtr<Operation<Manager *>> request;
     ComPtr<Manager> manager;
     ComPtr<Session> session;
-    if (SUCCEEDED(hr) && SUCCEEDED(factory->Request(&request)) && finish(request.Get(), manager.GetAddressOf()) && manager) {
+    if (previous.managerRef && SUCCEEDED(previous.managerRef->Resolve(managerIid, reinterpret_cast<void **>(manager.GetAddressOf()))))
+        result.managerRef=previous.managerRef;
+    if (!manager && SUCCEEDED(hr) && SUCCEEDED(factory->Request(&request)) && finish(request.Get(), manager.GetAddressOf()) && manager)
+        RoGetAgileReference(AGILEREFERENCE_DEFAULT,managerIid,manager.Get(),&result.managerRef);
+    if (manager) {
         manager->Current(&session);
-        if (!isPlaying(session.Get())) {
+        bool targetPrevious = command && !previous.sessionId.empty();
+        if (targetPrevious ? sessionId(session.Get()) != previous.sessionId : !isPlaying(session.Get())) {
             ComPtr<Sessions> all;
             UINT32 count=0;
             if (SUCCEEDED(manager->All(&all)) && all && SUCCEEDED(all->Size(&count)))
                 for (UINT32 i=0; i<count; ++i) {
                     ComPtr<Session> candidate;
-                    if (SUCCEEDED(all->At(i,&candidate)) && isPlaying(candidate.Get())) { session=candidate; break; }
+                    if (SUCCEEDED(all->At(i,&candidate)) && (targetPrevious ? sessionId(candidate.Get()) == previous.sessionId : isPlaying(candidate.Get()))) { session=candidate; break; }
                 }
         }
     }
-    if (!isPlaying(session.Get())) {
+    if ((!session || (command && sessionId(session.Get()) != previous.sessionId)) && previous.sessionRef) {
+        ComPtr<Session> cached;
+        ComPtr<Playback> info;
+        int status=0;
+        if (SUCCEEDED(previous.sessionRef->Resolve(sessionIid,reinterpret_cast<void **>(cached.GetAddressOf()))) &&
+            cached && SUCCEEDED(cached->GetPlayback(&info)) && info && SUCCEEDED(info->Status(&status)) &&
+            (status == 4 || status == 5)) session=cached;
+    }
+    if (command && (!session || sessionId(session.Get()) != previous.sessionId)) return read(0, previous);
+    if (!command && !isPlaying(session.Get()) && (!session || !previous.hasSession || sessionId(session.Get()) != previous.sessionId)) {
         auto fallback=yandexAudio();
+        fallback.managerRef=result.managerRef;
         if (fallback.playing || !session) return fallback;
     }
     result.hasSession=true;
+    result.sessionId=sessionId(session.Get());
+    RoGetAgileReference(AGILEREFERENCE_DEFAULT,sessionIid,session.Get(),&result.sessionRef);
     if (command) {
         ComPtr<Action> action;
         if (command == 1)
@@ -242,6 +267,13 @@ inline Track read(int command, const Track &previous) {
             session->SetShuffle(previous.shuffle == 0, &action);
         if (command == 5 && previous.repeat >= 0)
             session->SetRepeat((previous.repeat + 1) % 3, &action);
+        if (command == 6) {
+            ComPtr<Timeline> timeline;
+            INT64 start=0, end=0;
+            if (SUCCEEDED(session->GetTimeline(&timeline)) && timeline &&
+                SUCCEEDED(timeline->Start(&start)) && SUCCEEDED(timeline->End(&end)) && end>start)
+                session->Seek(start + INT64((end-start)*std::clamp(fraction,0.,1.)), &action);
+        }
         boolean ok = false;
         finish(action.Get(), &ok);
     }
@@ -254,7 +286,7 @@ inline Track read(int command, const Track &previous) {
         props->Artist(&artist);
         result.title = take(title);
         result.artist = take(artist);
-        result.cover = (result.title == previous.title && result.artist == previous.artist)
+        result.cover = (previous.cover && result.sessionId == previous.sessionId && result.title == previous.title && result.artist == previous.artist)
                            ? previous.cover
                            : artwork(props.Get());
     }

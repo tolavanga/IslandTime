@@ -13,6 +13,7 @@
 #include <shellapi.h>
 #include <atomic>
 #include <thread>
+#include <deque>
 #include <iomanip>
 #include <cmath>
 
@@ -124,6 +125,8 @@ struct App {
     media::Track track;
     std::thread mediaWorker, toastWorker;
     bool mediaBusy = false, toastBusy = false;
+    struct MediaCommand { int action; double fraction; std::wstring session; };
+    std::deque<MediaCommand> mediaCommands;
     std::unique_ptr<Bitmap> photo, blur;
     std::vector<Hit> hits;
     DWORD cpu = 0, ram = 0;
@@ -304,16 +307,18 @@ struct App {
         if (GlobalMemoryStatusEx(&m))
             ram = m.dwMemoryLoad;
     }
-    void music(int command = 0) {
-        if (mediaBusy)
+    void music(int command = 0, double fraction = 0) {
+        if (mediaBusy) {
+            if (command && mediaCommands.size() < 16) mediaCommands.push_back({command, fraction, track.sessionId});
             return;
+        }
         if (mediaWorker.joinable())
             mediaWorker.join();
         lastMedia = GetTickCount64();
         mediaBusy = true;
-        mediaWorker = std::thread([this, command, previous = track] {
+        mediaWorker = std::thread([this, command, fraction, previous = track] {
             auto hr = RoInitialize(RO_INIT_MULTITHREADED);
-            auto result = new media::Track(SUCCEEDED(hr) ? media::read(command, previous) : media::Track{});
+            auto result = new media::Track(SUCCEEDED(hr) ? media::read(command, previous, fraction) : media::Track{});
             if (!PostMessageW(w, mediaMessage, 0, reinterpret_cast<LPARAM>(result)))
                 delete result;
             if (SUCCEEDED(hr))
@@ -709,7 +714,24 @@ struct App {
         c.label(track.title.empty() ? (track.playing ? (track.artist.empty() ? L"Идёт воспроизведение" : track.artist)
                                                      : L"Нет активного трека") : track.artist, 85, 238, 357, 20, 13,
                 c.t.muted);
-        if (!track.hasSession) return;
+        if (!track.hasSession) {
+            if (!track.sourceName.empty())
+                c.button(L"Открыть плеер", 157, 285, 156, 34, [] {
+                    EnumWindows([](HWND window, LPARAM)->BOOL {
+                        if (!IsWindowVisible(window) || GetWindow(window,GW_OWNER)) return TRUE;
+                        wchar_t cls[64]{};
+                        GetClassNameW(window,cls,64);
+                        if (wcscmp(cls,L"Chrome_WidgetWin_1")) return TRUE;
+                        auto name=fs::path(processPath(window)).filename().wstring();
+                        if (_wcsicmp(name.c_str(),L"Яндекс Музыка.exe") && _wcsicmp(name.c_str(),L"Yandex Music.exe") &&
+                            _wcsicmp(name.c_str(),L"YandexMusic.exe")) return TRUE;
+                        ShowWindowAsync(window,SW_RESTORE);
+                        SetForegroundWindow(window);
+                        return FALSE;
+                    },0);
+                });
+            return;
+        }
         c.box(24, 274, 422, 3, 2, c.t.nav);
         auto position = track.pos;
         if (track.playing && track.length > 0)
@@ -1416,6 +1438,11 @@ struct App {
             present(view, view.width, view.height);
     }
     void click(float x, float y) {
+        if (open && !animating && tab == 0 && !noticeUntil && track.hasSession && track.length > 0 &&
+            x >= 24 && x <= 446 && y >= 268 && y <= 282) {
+            music(6, (x-24)/422.);
+            return;
+        }
         if (animating) {
             toggle(!open);
             return;
@@ -1648,6 +1675,11 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         std::unique_ptr<media::Track> next(reinterpret_cast<media::Track *>(lp));
         app.receiveTrack(std::move(*next));
         app.mediaBusy = false;
+        while (!app.mediaCommands.empty() && !app.mediaBusy) {
+            auto cmd = app.mediaCommands.front();
+            app.mediaCommands.pop_front();
+            if (cmd.session == app.track.sessionId) app.music(cmd.action, cmd.fraction);
+        }
         app.schedule();
         if (!app.open || app.tab == 0)
             app.draw();
@@ -1783,7 +1815,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     }
     if (app.frameTimer)
         CloseHandle(app.frameTimer);
-    app.track.cover.reset();
+    app.track = {};
     app.photo.reset();
     app.blur.reset();
     fonts.cache.clear();
